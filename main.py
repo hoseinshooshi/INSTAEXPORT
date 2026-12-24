@@ -4,9 +4,11 @@ import argparse
 import csv
 import re
 import sys
+import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 from urllib.parse import urlparse
 
 import instaloader
@@ -24,6 +26,16 @@ CSV_COLUMNS = [
     "media_files",
     "download_status",
 ]
+RETRY_ATTEMPTS = 3
+RETRY_BASE_DELAY_SECONDS = 3
+MAX_CONSECUTIVE_ITERATOR_ERRORS = 3
+
+
+@dataclass
+class PostFetchError:
+    """An error raised while Instaloader was fetching the next post."""
+    shortcode: str | None
+    error: Exception
 
 
 def normalize_username(value: str) -> str:
@@ -46,7 +58,6 @@ def normalize_username(value: str) -> str:
 
 def extract_hashtags(caption: str) -> str:
     tags = re.findall(r"(?<!\w)#([\w\u200c\u0600-\u06FF]+)", caption, flags=re.UNICODE)
-    # Keep order while removing duplicates.
     unique_tags = list(dict.fromkeys(tags))
     return " ".join(f"#{tag}" for tag in unique_tags)
 
@@ -74,12 +85,149 @@ def collect_media_files(post_dir: Path) -> list[Path]:
     )
 
 
+def retry_operation(
+    description: str,
+    operation: Callable[[], Any],
+    attempts: int = RETRY_ATTEMPTS,
+) -> Any:
+    """Retry a request a few times with increasing delays."""
+    for attempt in range(1, attempts + 1):
+        try:
+            return operation()
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            if attempt >= attempts:
+                raise
+            delay = RETRY_BASE_DELAY_SECONDS * attempt
+            print(
+                f"  Retry {attempt}/{attempts - 1} for {description} "
+                f"after {type(exc).__name__}: waiting {delay}s..."
+            )
+            time.sleep(delay)
+
+
+def read_post_field(
+    post: Any,
+    field_name: str,
+    default: Any,
+    errors: list[str],
+    shortcode: str,
+) -> Any:
+    """Read potentially lazy Instaloader fields without losing the whole post."""
+    try:
+        return retry_operation(
+            f"{shortcode} ({field_name})",
+            lambda: getattr(post, field_name),
+        )
+    except Exception as exc:
+        errors.append(f"{field_name}_{type(exc).__name__}")
+        print(f"  Could not read {field_name} for {shortcode}: {exc}")
+        return default
+
+
+def extract_shortcode_from_error(error: Exception) -> str | None:
+    match = re.search(r"/(?:p|reel|tv)/([A-Za-z0-9_-]+)", str(error))
+    return match.group(1) if match else None
+
+
+def iter_posts_resilient(profile: Any, limit: int) -> Iterator[Any | PostFetchError]:
+    """
+    Iterate profile posts. If fetching a page fails, restart the iterator,
+    skip already-seen posts, and skip a shortcode identified in the failed URL.
+    """
+    seen_shortcodes: set[str] = set()
+    attempted_posts = 0
+    consecutive_errors = 0
+
+    while attempted_posts < limit:
+        iterator = iter(profile.get_posts())
+
+        while attempted_posts < limit:
+            try:
+                post = next(iterator)
+            except StopIteration:
+                return
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                consecutive_errors += 1
+                failed_shortcode = extract_shortcode_from_error(exc)
+
+                print(
+                    f"\nWarning: Instagram failed while fetching the next post "
+                    f"({type(exc).__name__}): {exc}"
+                )
+
+                if failed_shortcode and failed_shortcode not in seen_shortcodes:
+                    seen_shortcodes.add(failed_shortcode)
+                    attempted_posts += 1
+                    yield PostFetchError(failed_shortcode, exc)
+
+                if consecutive_errors >= MAX_CONSECUTIVE_ITERATOR_ERRORS:
+                    print(
+                        "Stopping post discovery after repeated connection errors. "
+                        "All previously collected rows have been saved."
+                    )
+                    return
+
+                delay = RETRY_BASE_DELAY_SECONDS * consecutive_errors
+                print(f"Restarting the post list in {delay}s...")
+                time.sleep(delay)
+                break
+
+            try:
+                shortcode = str(post.shortcode)
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                attempted_posts += 1
+                consecutive_errors = 0
+                yield PostFetchError(None, exc)
+                continue
+
+            if shortcode in seen_shortcodes:
+                continue
+
+            seen_shortcodes.add(shortcode)
+            attempted_posts += 1
+            consecutive_errors = 0
+            yield post
+
+
+def save_csv(csv_path: Path, rows: list[dict[str, Any]]) -> None:
+    """Write a checkpoint so completed posts survive later failures."""
+    with csv_path.open("w", newline="", encoding="utf-8-sig") as csv_file:
+        writer = csv.DictWriter(csv_file, fieldnames=CSV_COLUMNS)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def make_error_row(index: int, shortcode: str | None, error: Exception) -> dict[str, Any]:
+    safe_shortcode = shortcode or f"unknown_{index}"
+    post_url = (
+        f"https://www.instagram.com/p/{shortcode}/"
+        if shortcode
+        else ""
+    )
+    return {
+        "post_number": index,
+        "shortcode": safe_shortcode,
+        "published_at_utc": "",
+        "post_type": "",
+        "caption": "",
+        "hashtags": "",
+        "post_url": post_url,
+        "media_files": "",
+        "download_status": f"fetch_error: {type(error).__name__}",
+    }
+
+
 def export_profile(username: str, limit: int, output_dir: Path) -> Path:
     profile_dir = output_dir / username
     profile_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = profile_dir / "posts.csv"
 
-    # Instaloader handles Instagram requests, carousels, image/video files,
-    # and rate-aware request timing. Each post is downloaded to its own folder.
     loader = instaloader.Instaloader(
         sleep=True,
         quiet=False,
@@ -103,68 +251,111 @@ def export_profile(username: str, limit: int, output_dir: Path) -> Path:
         print(f"Profile found: @{profile.username}")
         print(f"Collecting up to {limit} recent posts...\n")
 
-        for index, post in enumerate(profile.get_posts(), start=1):
-            if index > limit:
-                break
+        for index, item in enumerate(iter_posts_resilient(profile, limit), start=1):
+            if isinstance(item, PostFetchError):
+                row = make_error_row(index, item.shortcode, item.error)
+                rows.append(row)
+                save_csv(csv_path, rows)
+                print(f"  Skipped an inaccessible post: {row['shortcode']}")
+                continue
 
-            shortcode = post.shortcode
+            post = item
+            errors: list[str] = []
+
+            try:
+                shortcode = str(post.shortcode)
+            except Exception as exc:
+                shortcode = f"unknown_{index}"
+                errors.append(f"shortcode_{type(exc).__name__}")
+
             post_dir = profile_dir / shortcode
             post_dir.mkdir(parents=True, exist_ok=True)
 
-            caption = post.caption or ""
-            date_value = post.date_utc
+            caption = read_post_field(post, "caption", "", errors, shortcode) or ""
+            date_value = read_post_field(post, "date_utc", None, errors, shortcode)
+            post_type = read_post_field(post, "typename", "", errors, shortcode) or ""
+            post_url = read_post_field(
+                post,
+                "url",
+                f"https://www.instagram.com/p/{shortcode}/",
+                errors,
+                shortcode,
+            ) or f"https://www.instagram.com/p/{shortcode}/"
+
             if isinstance(date_value, datetime):
                 published_at = date_value.strftime("%Y-%m-%d %H:%M:%S")
             else:
-                published_at = str(date_value)
+                published_at = str(date_value or "")
 
-            status = "ok"
             print(f"[{index}/{limit}] Downloading {shortcode} ...")
 
             try:
-                loader.download_post(post, target=str(post_dir))
+                retry_operation(
+                    f"{shortcode} (media download)",
+                    lambda: loader.download_post(post, target=str(post_dir)),
+                )
             except Exception as exc:
-                status = f"download_error: {type(exc).__name__}"
-                print(f"  Warning: {exc}")
+                errors.append(f"download_{type(exc).__name__}")
+                print(f"  Media download failed for {shortcode}: {exc}")
 
-            # Save the caption beside the downloaded media, including when
-            # Instagram allows metadata access but media download fails.
-            description_file = post_dir / "description.txt"
-            description_file.write_text(caption, encoding="utf-8")
+            try:
+                (post_dir / "description.txt").write_text(caption, encoding="utf-8")
+            except Exception as exc:
+                errors.append(f"description_file_{type(exc).__name__}")
+                print(f"  Could not save description for {shortcode}: {exc}")
 
-            media_files = collect_media_files(post_dir)
+            try:
+                media_files = collect_media_files(post_dir)
+            except Exception as exc:
+                media_files = []
+                errors.append(f"media_scan_{type(exc).__name__}")
+                print(f"  Could not scan downloaded files for {shortcode}: {exc}")
+
+            row_status = "; ".join(errors) if errors else "ok"
             rows.append(
                 {
                     "post_number": index,
                     "shortcode": shortcode,
                     "published_at_utc": published_at,
-                    "post_type": getattr(post, "typename", ""),
+                    "post_type": post_type,
                     "caption": caption,
                     "hashtags": extract_hashtags(caption),
-                    "post_url": post.url,
+                    "post_url": str(post_url),
                     "media_files": relative_paths(media_files),
-                    "download_status": status,
+                    "download_status": row_status,
                 }
             )
 
+            # Save after each post: a later Instagram/network error won't erase this work.
+            save_csv(csv_path, rows)
             print(f"  Saved {len(media_files)} media file(s).")
 
     except KeyboardInterrupt:
         print("\nInterrupted. Saving the posts collected so far...")
     except Exception as exc:
         print(f"\nInstagram could not provide the profile/posts: {exc}", file=sys.stderr)
-        print("A public profile may still require login, or Instagram may be rate-limiting requests.", file=sys.stderr)
+        print(
+            "Instagram may be temporarily unavailable, require login, or be "
+            "rate-limiting requests.",
+            file=sys.stderr,
+        )
     finally:
-        loader.close()
+        try:
+            loader.close()
+        except Exception:
+            pass
 
-    csv_path = profile_dir / "posts.csv"
-    with csv_path.open("w", newline="", encoding="utf-8-sig") as csv_file:
-        writer = csv.DictWriter(csv_file, fieldnames=CSV_COLUMNS)
-        writer.writeheader()
-        writer.writerows(rows)
+    save_csv(csv_path, rows)
+
+    successful = sum(1 for row in rows if row["download_status"] == "ok")
+    with_media = sum(1 for row in rows if row["media_files"])
+    failed = len(rows) - successful
 
     print("\n----------------------------------------")
-    print(f"Exported posts: {len(rows)}")
+    print(f"Posts recorded: {len(rows)}")
+    print(f"Fully successful: {successful}")
+    print(f"Posts with media files: {with_media}")
+    print(f"Posts with errors / skipped: {failed}")
     print(f"CSV file: {csv_path}")
     print(f"Media folder: {profile_dir}")
     print("----------------------------------------")
@@ -185,7 +376,7 @@ def parse_args() -> argparse.Namespace:
         "--limit",
         type=int,
         default=20,
-        help="Maximum number of recent posts to export (default: 20).",
+        help="Maximum number of recent post attempts (default: 20).",
     )
     parser.add_argument(
         "--output",
